@@ -175,6 +175,22 @@ class FCI:
         A = eri[:, :, ar, ar]                        # A[p, q, k] = (pq|kk)
         Dall = A.transpose(2, 0, 1)                  # Dall[k, p, q] = (pq|kk)
         self.Msum = Dall[a1] + Dall[a2]              # (Na, n, n) = (Jb|i1i1)+(Jb|i2i2)
+
+        # ---- packed kernel data for the alpha-beta term ----------------
+        # for each i: (ia|Jb) packed as (J, a*b) so that one BLAS matmul
+        #     Vs @ slT[i]   ->  (s, a, b)
+        # gives the whole term for that i, and the scatter indices into tmp
+        self._slT, self._a_idx, self._o_idx = [], [], []
+        for i in range(n):
+            a_vals = self.a_list[i]
+            sl = eri[i, a_vals]                       # (a, J, b)
+            self._slT.append(sl.transpose(1, 0, 2).reshape(n, a_vals.size * n).copy())
+            S = self.str_with[i]
+            others = np.where(a1[S] == i, a2[S], a1[S])
+            self._a_idx.append(np.broadcast_to(a_vals[:, None], (a_vals.size, S.size)).copy())
+            self._o_idx.append(np.broadcast_to(others[None, :], (a_vals.size, S.size)).copy())
+        self._na_i = np.array([a.size for a in self.a_list])
+        self._tmp = np.zeros((n, n, Nb))
         self.h = h
 
     def _single_alpha_targets(self, i, a):
@@ -201,17 +217,17 @@ class FCI:
         out += np.einsum("IJb,IJ->Ib", self.Msum, V, optimize=True)
         out -= np.einsum("Ibb->Ib", self.Msum) * V
         # alpha single (Coulomb part) + alpha-beta double excitation
-        # accumulate on ordered (a, other) pairs -- the sorted pair index is
-        # reached twice (a,o) and (o,a), so a direct scatter would collide
-        tmp = np.zeros((n, n, self.Nb))
+        # one BLAS matmul per alpha orbital i; scatter on ordered (a, other)
+        # pairs because the sorted pair index is reached twice, (a,o) and (o,a)
+        tmp = self._tmp
+        tmp.fill(0.0)
         for i in range(n):
             S = self.str_with[i]
-            Vs = V[S]
-            blocks = np.einsum("sk,akb->asb", Vs, self.eri[i, self.a_list[i]],
-                               optimize=True)
-            others = np.where(self.a1[S] == i, self.a2[S], self.a1[S])
-            vals = self.sgn_ia[i][:, :, None] * blocks
-            tmp[self.a_list[i][:, None], others[None, :], :] += vals
+            Vs = V[S]                                   # (s, b)
+            na = self._na_i[i]
+            blk = (Vs @ self._slT[i]).reshape(S.size, na, self.Nb)
+            vals = self.sgn_ia[i][:, :, None] * blk.transpose(1, 0, 2)
+            tmp[self._a_idx[i], self._o_idx[i], :] += vals
         out += tmp[self.a1, self.a2] + tmp[self.a2, self.a1]
         return out
 

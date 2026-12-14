@@ -60,15 +60,15 @@
     }
   },
   "timing_20threads_pyscf_path": {
-    "note": "同一台机器 20 线程。pyscf 提供积分+SCF，FCI 用 pyscf 的 direct_spin1。total 为各阶段之和（48.1 s）；另一次对照运行里还额外花了 47 s 在 pyscf 上重算一遍 FCI 用于交叉验证，那部分不计入。",
+    "note": "同一台机器 20 线程，与本程序的 4 次同时段对比测量（2026-12-14）。pyscf 的 FCI 对角化在 49–52 s（4 次），积分 0.05 s，ROHF 0.2 s，UHF 0.13 s。MO 变换与 FCI 构建包含在 pyscf 的 FCI 调用内部。",
     "cc-pVTZ": {
-      "integrals": 0.1,
-      "rohf": 0.2,
-      "uhf": 0.1,
-      "mo_transform": 0.2,
-      "fci_setup": 0.5,
-      "fci": 47.0,
-      "total": 48.1
+      "integrals": 0.05,
+      "rohf": 0.19,
+      "uhf": 0.13,
+      "mo_transform": 0.0,
+      "fci_setup": 0.0,
+      "fci": 50.0,
+      "total": 50.4
     }
   }
 }

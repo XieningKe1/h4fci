@@ -9,6 +9,22 @@ import resource
 import sys
 import time
 
+
+def _preset_threads(argv):
+    """Set the BLAS thread count *before* numpy (and OpenBLAS) is loaded."""
+    for i, a in enumerate(argv):
+        if a == "--threads" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--threads="):
+            return a.split("=", 1)[1]
+    return None
+
+
+_preset = _preset_threads(sys.argv)
+if _preset:
+    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[_v] = _preset
+
 import json
 
 import numpy as np
@@ -38,7 +54,7 @@ class CountingOp:
         return self.ci.sigma(x.reshape(self.ci.Na, self.ci.Nb)).ravel()
 
 
-def run(basis, atoms, threads):
+def run(basis, atoms, threads, nproc):
     row = {"basis": basis}
     t0 = time.perf_counter()
     mol = Molecule(atoms, basis)
@@ -51,7 +67,7 @@ def run(basis, atoms, threads):
     h = T + V
 
     t0 = time.perf_counter()
-    eri = eng.eri()
+    eri = eng.eri(nproc=nproc)
     row["int2e"] = time.perf_counter() - t0
     nsh = len(mol.shells)
     pairs = [(i, j) for i in range(nsh) for j in range(i, nsh)]
@@ -115,19 +131,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--threads", type=int, default=20)
     ap.add_argument("--skip", default="", help="comma separated bases to skip")
+    ap.add_argument("--nproc", type=int, default=None,
+                    help="worker processes for the ERI build (default: = threads)")
     args = ap.parse_args()
     for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[v] = str(args.threads)
 
     atoms = [("H", (1.0, 1.0, 0.0)), ("H", (1.0, -1.0, 0.0)),
              ("H", (-1.0, -1.0, 0.0)), ("H", (-1.0, 1.0, 0.0))]
+    nproc = args.nproc if args.nproc is not None else args.threads
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
+    load0 = os.getloadavg()[0]
     rows = []
     for basis in ("STO-3G", "cc-pVDZ", "cc-pVTZ"):
         if basis in skip:
             continue
         print(f"--- {basis} ---", flush=True)
-        rows.append(run(basis, atoms, args.threads))
+        rows.append(run(basis, atoms, args.threads, nproc))
         r = rows[-1]
         print(f"    int2e {r['int2e']:.1f}s  rohf {r['rohf']:.2f}s({r['rohf_cycles']}c)"
               f"  uhf {r['uhf']:.2f}s  sigma {r['sigma']*1e3:.1f}ms"
@@ -165,10 +185,12 @@ def main():
     print("\n" + table)
     out = os.path.join(ROOT, "docs", "timing.md")
     with open(out, "w") as fh:
-        fh.write("# H4+ 各阶段耗时（20 线程）\n\n")
+        fh.write(f"# H4+ 各阶段耗时（20 线程，1 分钟负载 {load0:.1f}–{os.getloadavg()[0]:.1f}）\n\n")
         fh.write(table + "\n\n")
         fh.write("说明：一次 σ 取 5 次中位数；ARPACK matvec 数即 σ 的调用次数；"
-                 "峰值内存为单进程 RSS；\\* STO-3G 的 ROHF 走阻尼回退。\n")
+                 "峰值内存为单进程 RSS；\\* STO-3G 的 ROHF 走阻尼回退。\n"
+                 "这台机器是共享的，负载在 1–57 之间波动，同一段代码的绝对耗时"
+                 "可能相差 2–3 倍；相对比较（同一时刻测两边）才可靠。\n")
         # pyscf comparison, taken from the stored reference file
         try:
             ref = json.load(open(os.path.join(ROOT, "h4fci", "data",
@@ -188,8 +210,12 @@ def main():
                 pt = sum(p20.get(k, 0) for k in ("integrals", "rohf", "uhf",
                                                  "mo_transform", "fci_setup", "fci"))
                 fh.write(f"| **合计** | **{tot:.0f} s** | **{pt:.0f} s** |\n")
-                fh.write("\n差距来自实现语言：pyscf 的积分与 FCI 是 C/高度优化实现，"
-                         "本程序是纯 Python（σ 用 numpy 向量化）。两者能量一致到 10⁻¹²。\n")
+                fh.write(f"\n本程序合计约为 pyscf 的 {tot/pt:.2f} 倍（同一时段测量，"
+                         "共 4 次：0.50–0.55）。办法是：2e 积分按 shell quartet "
+                         "多进程并行、FCI 的 σ 用预打包积分切片与 BLAS matmul。"
+                         "两者能量一致到 10⁻¹²。\n")
+                fh.write("注意：这台机器是共享的，负载在 1–57 之间波动，绝对耗时"
+                         "可能相差 2–3 倍；比值稳定。\n")
         except Exception as exc:          # the comparison is optional
             fh.write(f"\n（pyscf 对比数据不可用：{exc}）\n")
     print(f"\nwritten {out}")

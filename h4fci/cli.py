@@ -19,7 +19,27 @@ import os
 import sys
 import time
 
-import numpy as np
+
+def _preset_threads(argv):
+    """Read --threads before numpy is imported.
+
+    OpenBLAS/OpenMP read their thread count when the library is first loaded,
+    so the environment must be set *before* ``import numpy``.
+    """
+    for i, a in enumerate(argv):
+        if a == "--threads" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--threads="):
+            return a.split("=", 1)[1]
+    return None
+
+
+_preset = _preset_threads(sys.argv)
+if _preset:
+    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[_v] = _preset
+
+import numpy as np                                        # noqa: E402
 
 from .basis import Molecule
 from .fci import FCI, transform_integrals
@@ -72,7 +92,11 @@ def main(argv=None):
     ap.add_argument("--basis", default="cc-pVTZ")
     ap.add_argument("--side", type=float, default=2.0)
     ap.add_argument("--nroots", type=int, default=3)
-    ap.add_argument("--threads", type=int, default=None)
+    ap.add_argument("--threads", type=int, default=None,
+                    help="BLAS/OpenMP threads")
+    ap.add_argument("--nproc", type=int, default=None,
+                    help="worker processes for the two-electron integrals "
+                         "(default: min(cpu_count, 20))")
     ap.add_argument("--cache", default="cache")
     ap.add_argument("--json", default=None)
     args = ap.parse_args(argv)
@@ -80,6 +104,8 @@ def main(argv=None):
     if args.threads:
         for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ[v] = str(args.threads)
+    if args.nproc is None:
+        args.nproc = min(os.cpu_count() or 1, 20)
 
     t_start = time.time()
     atoms = square_h4(args.side)
@@ -99,7 +125,7 @@ def main(argv=None):
     else:
         eng = IntegralEngine(mol)
         S, T, V = eng.one_electron()
-        eri = eng.eri(verbose=True)
+        eri = eng.eri(verbose=True, nproc=args.nproc)
         np.savez(fcache, S=S, T=T, V=V, eri=eri)
         print(f"integrals: computed ({time.time()-t0:.1f}s)")
     t_int = time.time() - t_start

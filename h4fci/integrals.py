@@ -28,6 +28,9 @@ factor appears in the assembly.
 
 from __future__ import annotations
 
+import ctypes
+import multiprocessing as mp
+
 import numpy as np
 from scipy.special import gammainc, gamma as _gamma
 
@@ -347,32 +350,81 @@ class IntegralEngine:
         return np.einsum("ijkl,Ii,Jj,Kk,Ll->IJKL", block,
                          s1.transf, s2.transf, s3.transf, s4.transf)
 
-    def eri(self, verbose: bool = False) -> np.ndarray:
-        mol = self.mol
-        n = mol.nao
-        out = np.zeros((n, n, n, n))
-        sh = mol.shells
-        nsh = len(sh)
+    # -- shell-quartet bookkeeping --------------------------------------
+    def _unique_quartets(self):
+        """Shell quartets unique under the 8-fold permutational symmetry."""
+        nsh = len(self.mol.shells)
         pairs = [(i, j) for i in range(nsh) for j in range(i, nsh)]
-        nq = 0
-        for pi, (i, j) in enumerate(pairs):
+        quartets = []
+        for pi in range(len(pairs)):
+            i, j = pairs[pi]
             for pk in range(pi, len(pairs)):
                 k, l = pairs[pk]
-                blk = self._eri_block(i, j, k, l)
-                self._put(out, (i, j, k, l), blk)
-                self._put(out, (j, i, k, l), blk.transpose(1, 0, 2, 3))
-                self._put(out, (i, j, l, k), blk.transpose(0, 1, 3, 2))
-                self._put(out, (j, i, l, k), blk.transpose(1, 0, 3, 2))
-                self._put(out, (k, l, i, j), blk.transpose(2, 3, 0, 1))
-                self._put(out, (l, k, i, j), blk.transpose(3, 2, 0, 1))
-                self._put(out, (k, l, j, i), blk.transpose(2, 3, 1, 0))
-                self._put(out, (l, k, j, i), blk.transpose(3, 2, 1, 0))
-                nq += 1
+                quartets.append((i, j, k, l))
+        return quartets
+
+    def _fill_quartet(self, dest, idx):
+        """Compute one shell quartet and write all 8 symmetric blocks."""
+        i, j, k, l = idx
+        blk = self._eri_block(i, j, k, l)
+        self._put(dest, (i, j, k, l), blk)
+        self._put(dest, (j, i, k, l), blk.transpose(1, 0, 2, 3))
+        self._put(dest, (i, j, l, k), blk.transpose(0, 1, 3, 2))
+        self._put(dest, (j, i, l, k), blk.transpose(1, 0, 3, 2))
+        self._put(dest, (k, l, i, j), blk.transpose(2, 3, 0, 1))
+        self._put(dest, (l, k, i, j), blk.transpose(3, 2, 0, 1))
+        self._put(dest, (k, l, j, i), blk.transpose(2, 3, 1, 0))
+        self._put(dest, (l, k, j, i), blk.transpose(3, 2, 1, 0))
+
+    def eri(self, verbose: bool = False, nproc: int = 1) -> np.ndarray:
+        """Full two-electron integrals in the spherical AO basis.
+
+        ``nproc > 1`` distributes the shell quartets over forked worker
+        processes that write into one shared buffer; disjoint quartets never
+        touch the same elements, so no locking is needed.
+        """
+        mol = self.mol
+        n = mol.nao
+        quartets = self._unique_quartets()
+        if nproc <= 1 or len(quartets) < 200:
+            out = np.zeros((n, n, n, n))
+            for idx in quartets:
+                self._fill_quartet(out, idx)
+            if verbose:
+                print(f"  [{len(quartets)} shell quartets, serial]")
+            return out
+
+        ctx = mp.get_context("fork")
+        buf = ctx.RawArray(ctypes.c_double, n ** 4)
+        nchunk = max(nproc * 4, 1)
+        chunks = [quartets[k::nchunk] for k in range(nchunk)]
+        with ctx.Pool(processes=nproc, initializer=_eri_worker_init,
+                      initargs=(self, buf, n)) as pool:
+            done = pool.map(_eri_worker, chunks)
+        out = np.frombuffer(buf, dtype=np.float64).reshape((n, n, n, n))
         if verbose:
-            print(f"  [{nq} shell quartets]")
+            print(f"  [{len(quartets)} shell quartets, {nproc} processes]")
         return out
 
     def _put(self, dest, idx, blk):
         sh = self.mol.shells
         sl = tuple(slice(sh[t].sstart, sh[t].sstart + sh[t].nsph) for t in idx)
         dest[sl] = blk
+
+
+# ----------------------------------------------------------------------
+# worker state for the parallel ERI build (module level so it can be pickled)
+_W: dict = {}
+
+
+def _eri_worker_init(engine, buf, n):
+    _W["engine"] = engine
+    _W["eri"] = np.frombuffer(buf, dtype=np.float64).reshape((n, n, n, n))
+
+
+def _eri_worker(quartets):
+    eng = _W["engine"]
+    dest = _W["eri"]
+    for idx in quartets:
+        eng._fill_quartet(dest, idx)
+    return len(quartets)
